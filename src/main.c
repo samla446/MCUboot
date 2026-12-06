@@ -118,9 +118,6 @@ static bool read_header(uint32_t *len, uint32_t *crc)
 {
 	uint32_t window = 0;
 	int64_t start = k_uptime_get();
-	ring_buf_init(&rbuf, sizeof(rbuf_data), rbuf_data);
-	uart_irq_callback_user_data_set(console, uart_isr, NULL);
-	uart_irq_rx_enable(console);
 	printk("[s] waiting for header (30s) ...\n");
 
 	while (k_uptime_get() - start < 30000) {
@@ -253,6 +250,9 @@ static void recv_image(void)
 
 int main(void)
 {
+	ring_buf_init(&rbuf, sizeof(rbuf_data), rbuf_data);
+	uart_irq_callback_user_data_set(console, uart_isr, NULL);
+	uart_irq_rx_enable(console);
 	if (!device_is_ready(led.port)) {
 		printk("Error: LED device %s is not ready\n", led.port->name);
 		return 0;
@@ -276,7 +276,7 @@ int main(void)
 		uint8_t ch;
 
 		/* 只有真收到字符才往下判 */
-		if (uart_poll_in(console, &ch) == 0) {
+		if (ring_buf_get(&rbuf, &ch, 1) == 1) {
 			if (ch == 'u') {
 				/* 请求 MCUboot 下次开机把 slot1 换上来试运行 */
 				int rc = boot_request_upgrade(false);

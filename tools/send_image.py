@@ -38,20 +38,16 @@ def main() -> None:
     print("发送中 ...")
 
     with serial.Serial(port, 115200, timeout=0.2) as ser:
-        # 1. 敲 's' 触发设备进入接收模式（设备主循环 1 秒才轮询一次串口）
+        # 1. 敲 's' 触发设备进入接收模式。
+        #    仍需等待：设备主循环 1 秒才轮询一次环形缓冲（这是延迟，不是丢包）。
         ser.write(b"s")
         ser.flush()
         print("已发送 's'，等待设备就绪 ...")
-        time.sleep(2.0)
+        time.sleep(1.5)
 
-        # 2. 发 12 字节头
-        ser.write(header)
-        ser.flush()
-        # 等设备读完头、打印完提示，避免它忙的时候 UART 缓冲溢出
-        time.sleep(0.3)
-
-        # 3. 发数据
-        ser.write(payload)
+        # 2. 发 12 字节头 + 数据。
+        #    中间不用再等：中断 + 环形缓冲已吸收设备打印期间的瞬时突发。
+        ser.write(header + payload)
         ser.flush()
         print("发送完成，等待设备输出 (8 秒) ...\n")
 
