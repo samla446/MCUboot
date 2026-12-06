@@ -32,7 +32,7 @@
 ├── CMakeLists.txt        # 标准 Zephyr 应用，sysbuild 按目录名注册为镜像 mcuboot_ab
 ├── prj.conf              # 基础配置 + A 版本号 v1.0.0
 ├── prj_b.conf            # B 版本号 v1.1.0（叠加在 prj.conf 之上）
-├── src/main.c            # 应用：LED 心跳、串口 OTA 接收、CRC 校验、写 slot1、确认镜像
+├── src/main.c            # 应用：LED 心跳、UART 中断接收、CRC 校验、流式写 slot1、确认镜像
 ├── tools/send_image.py   # PC 端发送脚本：加帧头、算 CRC32、串口发送
 └── .gitignore
 ```
@@ -71,12 +71,12 @@
 
 ```mermaid
 flowchart TD
-    PC["PC: send_image.py"] -->|"敲 's' + 12 字节帧头 + 固件包"| APP["A 运行中 (slot0)"]
-    APP --> CRC{"长度合法? CRC32 匹配?"}
+    PC["PC: send_image.py"] -->|"敲 's' + 12 字节帧头 + 固件包"| IRQ["UART 中断 + 环形缓冲"]
+    IRQ --> CRC{"长度合法?"}
     CRC -->|否| DROP["丢弃, 回到主循环"]
     CRC -->|是| ERASE["擦除 slot1 (从偏移 0)"]
-    ERASE --> WRITE["写入 slot1 (从偏移 0x2000, 16 字节对齐)"]
-    WRITE --> VERIFY{"读回 CRC 一致?"}
+    ERASE --> STREAM["边收边写 (256 B/块, 16 字节对齐, 增量 CRC)"]
+    STREAM --> VERIFY{"传输 CRC 与读回 CRC 一致?"}
     VERIFY -->|否| FAIL["报错, 不请求升级"]
     VERIFY -->|是| REQ["boot_request_upgrade(false) → TEST"]
     REQ --> RESET["复位"]
@@ -141,6 +141,10 @@ CONFIG_IMG_MANAGER=y
 # crc32_ieee() 用于校验固件包
 CONFIG_CRC=y
 
+# UART 中断接收 + 环形缓冲（避免打印时丢字节）
+CONFIG_UART_INTERRUPT_DRIVEN=y
+CONFIG_RING_BUFFER=y
+
 CONFIG_MCUBOOT_IMGTOOL_SIGN_VERSION="1.0.0+0"
 ```
 
@@ -195,9 +199,9 @@ west flash -d build_a
 python <repo>/tools/send_image.py COM10 build_b/mcuboot_ab/zephyr/zephyr.signed.bin
 ```
 
-脚本会自动：发送 `s` 触发接收模式 → 等设备就绪 → 发帧头 → 发数据 → 打印设备输出。
+脚本会自动：发送 `s` 触发接收模式 → 等设备就绪 → 发帧头 + 数据 → 打印设备输出。
 
-> 设备主循环每 1 秒才轮询一次串口，所以脚本在发送 `s` 后等待 2 秒；帧头与数据之间也留了间隔，避免设备打印提示时 UART 接收缓冲溢出丢字节。
+> 设备主循环每 1 秒才轮询一次环形缓冲，所以脚本在发送 `s` 后等待 1.5 秒；帧头与数据之间**不再需要**间隔——中断 + 环形缓冲已经吸收了设备打印期间的瞬时突发。
 
 ### 7.5 切换与确认
 
@@ -218,13 +222,12 @@ A: keys: u=request upgrade, r=read slot1, s=receive image
 
 ```text
 [s] waiting for header (30s) ...
-[s] receiving 26752 bytes ...
-[s] crc exp=0x7740b8a7 got=0x7740b8a7 -> OK
-  head: 3d b8 f3 96 00 00 00 00 00 04 00 00 30 63 00 00 00 00 00 00 01 01 00 00 ...
+[s] receiving 27084 bytes ...
 [w] erase 0xa000 bytes ...
 [w] erase rc=0
-[w] write 26752 bytes ...
-[w] verify: exp=0x7740b8a7 got=0x7740b8a7 -> OK
+[w] streaming 27084 bytes ...
+[s] crc exp=0xa5e5d17d got=0xa5e5d17d -> OK
+[w] verify: exp=0xa5e5d17d got=0xa5e5d17d -> OK
 ```
 
 **切换成功：**
@@ -263,19 +266,22 @@ I: Image version: v1.0.0
 2. **offset 模式的地址**：镜像写 `0x0810_2000`，擦除却要从 `0x0810_0000` 开始，二者不能混用。
 3. **Kconfig 依赖**：应用默认不能写 Flash，需要 `FLASH / FLASH_MAP / STREAM_FLASH / IMG_MANAGER`；CRC 需要 `CONFIG_CRC`。
 4. **版本号配置拼写**：`CONFIG_MCUBOOT_IMTOOL_SIGN_VERSION` 少写一个 `G` 不会报错，只会静默失效、版本停在 `0.0.0+0`。
-5. **UART 丢字节**：帧头解析完立刻 `printk`，打印期间到达的字节会因硬件缓冲溢出而丢失。PC 端必须在"头"和"数据"之间留间隔。
-6. **设备轮询周期**：主循环 1 秒才读一次串口，超过这个时间没按 `s`（或没发 `s`），设备不会进入接收模式。
+5. **UART 丢字节**：轮询模式下，帧头解析完立刻 `printk`，打印期间到达的字节会因硬件 FIFO 溢出而丢失；改用中断 + 环形缓冲后解决。
+6. **设备轮询周期**：主循环 1 秒才读一次环形缓冲，超过这个时间没按 `s`（或没发 `s`），设备不会进入接收模式。
 7. **PowerShell 参数拆分**：`-DEXTRA_CONF_FILE=prj_b.conf` 需要整条加引号；而 `STM32_Programmer_CLI -e [...]` 反而要把方括号和地址拆成独立参数。
 8. **`FIXED_PARTITION_ID` 已弃用**：Zephyr 4.4 起改用 `PARTITION_ID(label)`。
+9. **`CONFIG_UART_INTERRUPT_DRIVEN` 缺失**：只开 `CONFIG_RING_BUFFER` 不开它，`uart_irq_*` API 编译能过但运行空转，`s` 永远收不到——和 IMGTOOL 拼写错同类"静默失效"。
+10. **中断开启后命令检测要走环形缓冲**：ISR 会抢走 FIFO 里的字节，主循环再调 `uart_poll_in` 就读不到，`u`/`r`/`s` 全失灵；要改成 `ring_buf_get`。
+11. **`uart_irq_update()` 返回 void**：不能放进 `while (uart_irq_update(dev) && ...)` 当条件，要单独调一行再判 `uart_irq_rx_ready`。
 
 ---
 
 ## 10. 后续计划
 
-- [ ] 接收改为中断 / DMA + 环形缓冲，去掉 `printk` 与轮询造成的时序窗口，支持更快波特率
-- [ ] 分块流式写入 `flash_img`，省掉 32 KB 的整包缓冲，支持超过 RAM 的大固件
+- [x] 接收改为中断 + 环形缓冲（`CONFIG_UART_INTERRUPT_DRIVEN` + `ring_buf`），去掉 printk 丢字节的时序窗口
+- [x] 分块流式写入：256 B 一块边收边写，增量 CRC，去掉 32 KB 整包缓冲
+- [ ] 传输层替换为 CAN（需 SN65HVD230 + USB-CAN），实现「上位机 → CAN → 设备写备份槽 → 请求切换 → 确认/回滚」的车载 OTA 链路
 - [ ] 断点续传与重传：断线后从已写入偏移继续，而不是整包重来
-- [ ] 传输层替换为 CAN，实现「上位机 → CAN → 设备写备份槽 → 请求切换 → 确认/回滚」的完整车载 OTA 链路
 - [ ] 升级失败注入测试（篡改镜像、交换中途断电），验证恢复能力
 
 ---

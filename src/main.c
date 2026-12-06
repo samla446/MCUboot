@@ -67,22 +67,10 @@ static void dump_slot1(uint32_t off){
 	printk("magic = 0x%08x\n", magic);
 }
 
-/* 打印 n 个字节，十六进制 */
-static void dump_hex(const char *tag, const uint8_t *b, size_t n)
-{
-	printk("%s:", tag);
-	for (int i = 0; i < (int)n; i++) {
-		printk(" %02x", b[i]);
-	}
-	printk("\n");
-}
-
 /* ================= 串口收固件包 ================= */
 
 #define IMG_MAGIC 0x31475055u   /* 'U' 'P' 'G' '1' 按小端读出来的值 */
 #define IMG_MAX   (32 * 1024)
-
-static uint8_t img_buf[IMG_MAX];
 
 /* 等一个字节，超时返回 -1 */
 static int wait_byte(uint32_t timeout_ms)
@@ -141,14 +129,15 @@ static bool read_header(uint32_t *len, uint32_t *crc)
 	return false;
 }
 
-/* 把 img_buf 里的 len 字节写入 slot1，并读回校验 */
-static int write_slot1(uint32_t len, uint32_t crc_exp)
+/* 边收边写：先擦 slot1，再按块接收、算 CRC、写入 flash，最后读回校验 */
+static int ota_stream(uint32_t len, uint32_t crc_exp)
 {
 	const struct flash_area *fa;
 	uint8_t pad[16];
+	static uint8_t chunk[256];
 	static uint8_t chk[256];
 	uint32_t erase_len = ROUND_UP(SLOT1_IMG_OFF + len, SECTOR_SIZE);
-	uint32_t pos, crc_got = 0;
+	uint32_t received = 0, crc = 0, off, pos, crc_got = 0;
 	int rc;
 
 	rc = flash_area_open(PARTITION_ID(slot1_partition), &fa);
@@ -163,7 +152,7 @@ static int write_slot1(uint32_t len, uint32_t crc_exp)
 		goto out;
 	}
 
-	/* 1. 从偏移 0 擦起 */
+	/* 1. 先擦（在收数据之前） */
 	printk("[w] erase 0x%x bytes ...\n", erase_len);
 	rc = flash_area_erase(fa, 0, erase_len);
 	printk("[w] erase rc=%d\n", rc);
@@ -171,26 +160,51 @@ static int write_slot1(uint32_t len, uint32_t crc_exp)
 		goto out;
 	}
 
-	/* 2. 从 0x2000 开始，按 16 字节一块写入 */
-	printk("[w] write %u bytes ...\n", len);
-	for (pos = 0; pos < len; pos += sizeof(pad)) {
-		uint32_t n = MIN(sizeof(pad), len - pos);
+	/* 2. 边收边写 */
+	printk("[w] streaming %u bytes ...\n", len);
+	while (received < len) {
+		uint32_t want = MIN(sizeof(chunk), len - received);
+		uint32_t aligned = want & ~(uint32_t)0x0F;
 
-		if (n == sizeof(pad)) {
-			rc = flash_area_write(fa, SLOT1_IMG_OFF + pos, img_buf + pos, sizeof(pad));
-		} else {
-			/* 最后一块不足 16 字节：用 0xff 补齐 */
-			memset(pad, 0xff, sizeof(pad));
-			memcpy(pad, img_buf + pos, n);
-			rc = flash_area_write(fa, SLOT1_IMG_OFF + pos, pad, sizeof(pad));
-		}
-		if (rc < 0) {
-			printk("[w] write failed at 0x%x rc=%d\n", pos, rc);
+		if (read_exact(chunk, want, 3000) < 0) {
+			printk("[w] data timeout\n");
+			rc = -1;
 			goto out;
 		}
+
+		crc = crc32_ieee_update(crc, chunk, want);
+		off = SLOT1_IMG_OFF + received;
+
+		/* 写 16 字节对齐的整块部分 */
+		if (aligned) {
+			rc = flash_area_write(fa, off, chunk, aligned);
+			if (rc < 0) {
+				printk("[w] write failed at 0x%x rc=%d\n", off, rc);
+				goto out;
+			}
+		}
+		/* 最后一块不足 16 字节：用 0xff 补齐 */
+		if (aligned != want) {
+			memset(pad, 0xff, sizeof(pad));
+			memcpy(pad, chunk + aligned, want - aligned);
+			rc = flash_area_write(fa, off + aligned, pad, sizeof(pad));
+			if (rc < 0) {
+				printk("[w] write failed at 0x%x rc=%d\n", off + aligned, rc);
+				goto out;
+			}
+		}
+		received += want;
 	}
 
-	/* 3. 读回算 CRC */
+	/* 3. 传输 CRC 校验 */
+	printk("[s] crc exp=0x%08x got=0x%08x -> %s\n",
+	       crc_exp, crc, crc_exp == crc ? "OK" : "MISMATCH");
+	if (crc_exp != crc) {
+		rc = -EIO;
+		goto out;
+	}
+
+	/* 4. 读回 flash 再验一遍 */
 	for (pos = 0; pos < len; ) {
 		uint32_t n = MIN(sizeof(chk), len - pos);
 
@@ -212,10 +226,10 @@ out:
 	flash_area_close(fa);
 	return rc;
 }
-/* 接收一帧固件包：校验长度和 CRC，先不写 flash */
+/* 接收一帧固件包：校验长度，然后边收边写 slot1 */
 static void recv_image(void)
 {
-	uint32_t len, crc_exp, crc_got;
+	uint32_t len, crc_exp;
 
 	if (!read_header(&len, &crc_exp)) {
 		printk("[s] no header, give up\n");
@@ -227,21 +241,8 @@ static void recv_image(void)
 	}
 
 	printk("[s] receiving %u bytes ...\n", len);
-	if (read_exact(img_buf, len, 3000) < 0) {
-		printk("[s] data timeout\n");
-		return;
-	}
 
-	crc_got = crc32_ieee(img_buf, len);
-	printk("[s] crc exp=0x%08x got=0x%08x -> %s\n",
-	       crc_exp, crc_got, crc_exp == crc_got ? "OK" : "MISMATCH");
-	if (crc_exp != crc_got) {
-		printk("[s] CRC mismatch, give up\n");
-		return;
-	}
-	dump_hex("  head", img_buf, 32);
-
-	if (write_slot1(len, crc_exp) == 0) {
+	if (ota_stream(len, crc_exp) == 0) {
 		printk("[s] image written to slot1, press 'u' then RESET to upgrade\n");
 	}
 }
