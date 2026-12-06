@@ -7,6 +7,13 @@
 #include <zephyr/storage/flash_map.h>
 #include <zephyr/sys/crc.h>
 #include <string.h>
+#include <zephyr/sys/ring_buffer.h>
+
+#define RBUF_SIZE 4096
+
+static uint8_t rbuf_data[RBUF_SIZE];
+static struct ring_buf rbuf;
+static bool uart_overrun;
 
 #define LED0_NODE DT_ALIAS(led0)
 static const struct gpio_dt_spec led = GPIO_DT_SPEC_GET(LED0_NODE, gpios);
@@ -16,6 +23,24 @@ static const struct device *const console = DEVICE_DT_GET(DT_CHOSEN(zephyr_conso
 #define APP_TAG "A"
 #define SLOT1_IMG_OFF  0x2000
 #define SECTOR_SIZE    8192
+
+static void uart_isr(const struct device *dev, void *user_data)
+{
+	uint8_t b;
+
+	uart_irq_update(dev);
+
+	if (uart_irq_rx_ready(dev) <= 0) {
+		return;
+	}
+
+	/* 读空 FIFO */
+	while (uart_fifo_read(dev, &b, 1) == 1) {
+		if (ring_buf_put(&rbuf, &b, 1) != 1) {
+			uart_overrun = true;
+		}
+	}
+}
 
 /*从slot的off偏移处读32字节，然后打印*/
 static void dump_slot1(uint32_t off){
@@ -62,13 +87,14 @@ static uint8_t img_buf[IMG_MAX];
 /* 等一个字节，超时返回 -1 */
 static int wait_byte(uint32_t timeout_ms)
 {
-	uint8_t c;
+	uint8_t b;
 	int64_t start = k_uptime_get();
 
 	while (k_uptime_get() - start < (int64_t)timeout_ms) {
-		if (uart_poll_in(console, &c) == 0) {
-			return c;
+		if (ring_buf_get(&rbuf, &b, 1) == 1) {
+			return b;
 		}
+		k_msleep(1);   /* 让出 CPU，给 ISR 机会 */
 	}
 	return -1;
 }
@@ -92,7 +118,9 @@ static bool read_header(uint32_t *len, uint32_t *crc)
 {
 	uint32_t window = 0;
 	int64_t start = k_uptime_get();
-
+	ring_buf_init(&rbuf, sizeof(rbuf_data), rbuf_data);
+	uart_irq_callback_user_data_set(console, uart_isr, NULL);
+	uart_irq_rx_enable(console);
 	printk("[s] waiting for header (30s) ...\n");
 
 	while (k_uptime_get() - start < 30000) {
